@@ -94,6 +94,12 @@ The core operations accept `insitu.Options{ProjectDir, Provider}`:
   without resolving a newer revision.
 - `insitu.RunWaves(ctx, project, names...)` runs the named waves in argument
   order. `insitu.RunTask(ctx, project, id)` runs a task independently.
+- `insitu.RunWavesWithObserver(ctx, project, observer, names...)` and
+  `insitu.RunTaskWithObserver(ctx, project, id, observer)` also notify an
+  `insitu.TaskObserver` immediately before and after each task. Observer
+  methods may run concurrently and must synchronize shared state. A start
+  observer error prevents that task from running; any observer error is
+  included in the execution failures.
 
 Execution returns `insitu.ExecutionResult`, including each command, exit code,
 output, duration, and all observed failures. Continued execution after an

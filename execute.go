@@ -12,8 +12,20 @@ type entryOutcome struct {
 	die    bool
 }
 
+// TaskObserver receives task lifecycle events. Parallel waves may call an
+// observer concurrently; implementations must synchronize shared state.
+type TaskObserver interface {
+	TaskStarted(Task) error
+	TaskFinished(TaskResult) error
+}
+
 // RunTask executes one task independently in its inventory's working directory.
 func RunTask(ctx context.Context, project *Project, taskID string) ExecutionResult {
+	return RunTaskWithObserver(ctx, project, taskID, nil)
+}
+
+// RunTaskWithObserver executes a task and reports its lifecycle to observer.
+func RunTaskWithObserver(ctx context.Context, project *Project, taskID string, observer TaskObserver) ExecutionResult {
 	if project == nil {
 		return ExecutionResult{Failures: []error{errors.New("project is nil")}}
 	}
@@ -22,12 +34,17 @@ func RunTask(ctx context.Context, project *Project, taskID string) ExecutionResu
 		return ExecutionResult{Failures: []error{fmt.Errorf("unknown task %q", taskID)}}
 	}
 	settings := withDefaults(mergeSettings(project.Defaults, taskSettings(task)))
-	return runOneTask(ctx, project.Dir, task, settings)
+	return runOneTask(ctx, project.Dir, task, settings, observer)
 }
 
 // RunWaves executes named waves in argument order. A failed wave with effective
 // die-on-error=true prevents later selected waves from starting.
 func RunWaves(ctx context.Context, project *Project, names ...string) ExecutionResult {
+	return RunWavesWithObserver(ctx, project, nil, names...)
+}
+
+// RunWavesWithObserver executes waves and reports task lifecycles to observer.
+func RunWavesWithObserver(ctx context.Context, project *Project, observer TaskObserver, names ...string) ExecutionResult {
 	if project == nil {
 		return ExecutionResult{Failures: []error{errors.New("project is nil")}}
 	}
@@ -39,7 +56,7 @@ func RunWaves(ctx context.Context, project *Project, names ...string) ExecutionR
 			break
 		}
 		settings := withDefaults(mergeSettings(project.Defaults, wave.Settings))
-		waveResult := runWave(ctx, project, wave, settings)
+		waveResult := runWave(ctx, project, wave, settings, observer)
 		result.Tasks = append(result.Tasks, waveResult.Tasks...)
 		result.Failures = append(result.Failures, waveResult.Failures...)
 		if waveResult.Failed() && *settings.DieOnError {
@@ -49,19 +66,30 @@ func RunWaves(ctx context.Context, project *Project, names ...string) ExecutionR
 	return result
 }
 
-func runOneTask(ctx context.Context, dir string, task Task, settings Settings) ExecutionResult {
+func runOneTask(ctx context.Context, dir string, task Task, settings Settings, observer TaskObserver) ExecutionResult {
+	if observer != nil {
+		if err := observer.TaskStarted(task); err != nil {
+			return ExecutionResult{Failures: []error{fmt.Errorf("observe start of task %q: %w", task.ID, err)}}
+		}
+	}
 	outcome := runCommand(ctx, dir, task, settings)
 	result := ExecutionResult{Tasks: []TaskResult{outcome}}
 	if outcome.Err != nil {
 		result.Failures = append(result.Failures, outcome.Err)
 	}
+	if observer != nil {
+		if err := observer.TaskFinished(outcome); err != nil {
+			result.Failures = append(result.Failures, fmt.Errorf("observe completion of task %q: %w", task.ID, err))
+		}
+	}
 	return result
 }
 
-func runWave(ctx context.Context, project *Project, wave Wave, settings Settings) ExecutionResult {
+func runWave(ctx context.Context, project *Project, wave Wave, settings Settings, observer TaskObserver) ExecutionResult {
 	count := len(wave.Entries)
 	outcomes := make([]entryOutcome, count)
 	done := make([]bool, count)
+	started := make([]bool, count)
 	running := 0
 	stopped := false
 	completed := 0
@@ -90,7 +118,7 @@ func runWave(ctx context.Context, project *Project, wave Wave, settings Settings
 		if task, ok := project.Tasks[entry.ID]; ok {
 			effective := mergeSettings(parent, taskSettings(task))
 			effective = withDefaults(mergeSettings(effective, entrySettings(entry)))
-			result := runOneTask(ctx, project.Dir, task, effective)
+			result := runOneTask(ctx, project.Dir, task, effective, observer)
 			return entryOutcome{result: result, err: result.Error(), die: *effective.DieOnError}
 		}
 		nested, ok := project.Waves[entry.ID]
@@ -100,7 +128,7 @@ func runWave(ctx context.Context, project *Project, wave Wave, settings Settings
 		}
 		effective := mergeSettings(parent, nested.Settings)
 		effective = withDefaults(mergeSettings(effective, entrySettings(entry)))
-		result := runWave(ctx, project, nested, effective)
+		result := runWave(ctx, project, nested, effective, observer)
 		return entryOutcome{result: result, err: result.Error(), die: *effective.DieOnError}
 	}
 
@@ -110,13 +138,14 @@ func runWave(ctx context.Context, project *Project, wave Wave, settings Settings
 		if !stopped {
 			parallel := settings.Parallel == nil || *settings.Parallel
 			for i := 0; i < count; i++ {
-				if done[i] || !ready(i) {
+				if started[i] || !ready(i) {
 					continue
 				}
 				if !parallel && running > 0 {
 					break
 				}
 				running++
+				started[i] = true
 				scheduled = true
 				go func(index int) { completedEntries <- completedEntry{index: index, outcome: run(index)} }(i)
 				if !parallel {

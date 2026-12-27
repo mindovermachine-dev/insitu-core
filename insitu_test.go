@@ -563,6 +563,143 @@ func TestFailFastDoesNotScheduleReadyEntriesAndWaitsForRunningTasks(t *testing.T
 	}
 }
 
+type testTaskObserver struct {
+	events    chan string
+	results   chan TaskResult
+	startErr  error
+	finishErr error
+}
+
+func (o *testTaskObserver) TaskStarted(task Task) error {
+	if o.events != nil {
+		o.events <- "start:" + task.ID
+	}
+	return o.startErr
+}
+
+func (o *testTaskObserver) TaskFinished(result TaskResult) error {
+	if o.events != nil {
+		o.events <- "finish:" + result.Task
+	}
+	if o.results != nil {
+		o.results <- result
+	}
+	return o.finishErr
+}
+
+func TestParallelTasksRunOnceAndAreObservedAsTheyComplete(t *testing.T) {
+	dir := writeProject(t, map[string]string{
+		configFile: `waves:
+  - id: main
+    entries:
+      - id: fast
+      - id: slow
+`,
+		inventoryFile: `inventory:
+  - id: fast
+    command: echo fast >> runs
+  - id: slow
+    command: while [ ! -f release ]; do sleep 0.01; done; echo slow >> runs
+`,
+	})
+	project, err := LoadProject(context.Background(), Options{ProjectDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0o644); err != nil {
+			t.Errorf("release blocked task: %v", err)
+		}
+	})
+	observer := &testTaskObserver{events: make(chan string, 10)}
+	done := make(chan ExecutionResult, 1)
+	go func() { done <- RunWavesWithObserver(context.Background(), project, observer, "main") }()
+
+	events := map[string]int{}
+	for events["finish:fast"] == 0 || events["start:slow"] == 0 {
+		select {
+		case event := <-observer.events:
+			events[event]++
+		case result := <-done:
+			t.Fatalf("wave returned before slow task completed: %#v", result)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for task events")
+		}
+	}
+	select {
+	case event := <-observer.events:
+		t.Fatalf("unexpected event while slow task is blocked: %s", event)
+	case result := <-done:
+		t.Fatalf("wave returned before slow task completed: %#v", result)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-done:
+		if result.Failed() || len(result.Tasks) != 2 {
+			t.Fatalf("unexpected result: %#v", result)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wave did not wait for the slow task")
+	}
+	for len(observer.events) > 0 {
+		events[<-observer.events]++
+	}
+	for _, event := range []string{"start:fast", "finish:fast", "start:slow", "finish:slow"} {
+		if events[event] != 1 {
+			t.Fatalf("event %q occurred %d times: %v", event, events[event], events)
+		}
+	}
+	runs, err := os.ReadFile(filepath.Join(dir, "runs"))
+	if err != nil || strings.Count(string(runs), "fast\n") != 1 || strings.Count(string(runs), "slow\n") != 1 {
+		t.Fatalf("unexpected task runs: %q, error: %v", runs, err)
+	}
+}
+
+func TestObserverReceivesFailedTaskResult(t *testing.T) {
+	dir := writeProject(t, projectFiles("inventory:\n  - id: task\n    command: exit 7\n"))
+	project, err := LoadProject(context.Background(), Options{ProjectDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := &testTaskObserver{results: make(chan TaskResult, 1)}
+	result := RunTaskWithObserver(context.Background(), project, "task", observer)
+	if !result.Failed() {
+		t.Fatal("failing task succeeded")
+	}
+	select {
+	case observed := <-observer.results:
+		if observed.Task != "task" || observed.ExitCode != 7 || observed.Err == nil {
+			t.Fatalf("unexpected observed result: %#v", observed)
+		}
+	default:
+		t.Fatal("failed task completion was not observed")
+	}
+}
+
+func TestObserverErrorsFailExecution(t *testing.T) {
+	dir := writeProject(t, projectFiles("inventory:\n  - id: task\n    command: touch ran\n"))
+	project, err := LoadProject(context.Background(), Options{ProjectDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startFailure := &testTaskObserver{startErr: errors.New("start failed")}
+	result := RunTaskWithObserver(context.Background(), project, "task", startFailure)
+	if !result.Failed() || !strings.Contains(result.Error().Error(), "start failed") {
+		t.Fatalf("start observer failure not reported: %#v", result)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("task ran despite observer failure: %v", err)
+	}
+	finishFailure := &testTaskObserver{finishErr: errors.New("finish failed")}
+	result = RunTaskWithObserver(context.Background(), project, "task", finishFailure)
+	if !result.Failed() || !strings.Contains(result.Error().Error(), "finish failed") || len(result.Tasks) != 1 {
+		t.Fatalf("finish observer failure not reported: %#v", result)
+	}
+}
+
 func TestSchedulerContinuesAfterAllowedFailureAndHonorsNeeds(t *testing.T) {
 	dir := writeProject(t, map[string]string{
 		configFile: `defaults:
