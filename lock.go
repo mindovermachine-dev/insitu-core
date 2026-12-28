@@ -7,12 +7,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-const lockVersion = 1
+const lockVersion = 2
 
 // Lock records each requested remote reference and the immutable location
 // selected when the lock was refreshed.
@@ -25,6 +26,7 @@ type Lock struct {
 type LockEntry struct {
 	Requested string         `yaml:"requested" json:"requested"`
 	Location  RemoteLocation `yaml:"location" json:"location"`
+	TaskIDs   []string       `yaml:"tasks" json:"tasks"`
 }
 
 // RefreshLock resolves every remote reference, validates and caches its
@@ -42,41 +44,43 @@ func RefreshLock(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
-	lock := Lock{Version: lockVersion}
+	lock := Lock{Version: lockVersion, Imports: []LockEntry{}}
 	tasks := make(map[string]Task)
 	for _, item := range items {
-		if item.task != nil {
-			replaceTask(tasks, *item.task)
+		if item.task != nil || !strings.HasPrefix(item.reference, "@@") {
 			continue
 		}
-		if strings.HasPrefix(item.reference, "@@") {
-			if options.Provider == nil {
-				return fmt.Errorf("remote import %q requires a remote provider", item.reference)
-			}
-			location, err := options.Provider.ResolveRemote(ctx, item.reference)
-			if err != nil {
-				return fmt.Errorf("resolve remote import %q: %w", item.reference, err)
-			}
-			if err := validateLocation(location); err != nil {
-				return fmt.Errorf("resolve remote import %q: %w", item.reference, err)
-			}
-			folder, err := options.Provider.FetchRemote(ctx, location)
-			if err != nil {
-				return fmt.Errorf("fetch remote import %q at %s: %w", item.reference, location.Revision, err)
-			}
-			remoteTasks, err := parseRemoteFolder(folder, item.reference)
-			if err != nil {
-				return err
-			}
-			dir, err := writeCache(projectDir, location, folder)
-			if err != nil {
-				return fmt.Errorf("cache remote import %q: %w", item.reference, err)
-			}
-			for _, task := range remoteTasks {
-				task.dir = dir
-				replaceTask(tasks, task)
-			}
-			lock.Imports = append(lock.Imports, LockEntry{Requested: item.reference, Location: location})
+		if options.Provider == nil {
+			return fmt.Errorf("remote import %q requires a remote provider", item.reference)
+		}
+		location, err := options.Provider.ResolveRemote(ctx, item.reference)
+		if err != nil {
+			return fmt.Errorf("resolve remote import %q: %w", item.reference, err)
+		}
+		if err := validateLocation(location); err != nil {
+			return fmt.Errorf("resolve remote import %q: %w", item.reference, err)
+		}
+		folder, err := options.Provider.FetchRemote(ctx, location)
+		if err != nil {
+			return fmt.Errorf("fetch remote import %q at %s: %w", item.reference, location.Revision, err)
+		}
+		remoteTasks, err := parseRemoteFolder(folder, item.reference)
+		if err != nil {
+			return err
+		}
+		dir, err := writeCache(projectDir, location, folder)
+		if err != nil {
+			return fmt.Errorf("cache remote import %q: %w", item.reference, err)
+		}
+		for _, task := range remoteTasks {
+			task.dir = dir
+			task.Source = item.reference
+			replaceTask(tasks, task)
+		}
+		lock.Imports = append(lock.Imports, LockEntry{Requested: item.reference, Location: location, TaskIDs: taskIDs(remoteTasks)})
+	}
+	for _, item := range items {
+		if item.task != nil || strings.HasPrefix(item.reference, "@@") {
 			continue
 		}
 		localTasks, err := loadLocalImport(item.reference, filepath.Join(projectDir, inventoryFile))
@@ -84,6 +88,7 @@ func RefreshLock(ctx context.Context, options Options) error {
 			return err
 		}
 		for _, task := range localTasks {
+			task.Source = item.reference
 			replaceTask(tasks, task)
 		}
 	}
@@ -93,129 +98,161 @@ func RefreshLock(ctx context.Context, options Options) error {
 	if err := validateProject(config, tasks); err != nil {
 		return err
 	}
-	if len(lock.Imports) == 0 {
-		return nil
-	}
 	if err := writeLock(projectDir, lock); err != nil {
 		return fmt.Errorf("write %s: %w", lockFile, err)
 	}
 	return nil
 }
 
-// Sync checks the current remote references against the existing lock and
-// retrieves only cache entries that are missing. It never writes the lock.
+// Sync restores remote folders from the lock without reading project
+// configuration, resolving references, or modifying the lock.
 func Sync(ctx context.Context, options Options) error {
-	_, _, _, err := loadProject(ctx, options, true)
-	return err
+	dir, err := projectDirectory(options)
+	if err != nil {
+		return err
+	}
+	lock, err := readLock(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range lock.Imports {
+		if options.Provider == nil {
+			return fmt.Errorf("remote import %q requires a remote provider", entry.Requested)
+		}
+		folder, err := options.Provider.FetchRemote(ctx, entry.Location)
+		if err != nil {
+			return fmt.Errorf("fetch locked import %q: %w", entry.Requested, err)
+		}
+		tasks, err := parseRemoteFolder(folder, entry.Requested)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(taskIDs(tasks), entry.TaskIDs) {
+			return fmt.Errorf("locked task index for %q does not match inventory; run fetch", entry.Requested)
+		}
+		if err := restoreCache(dir, entry.Location, folder); err != nil {
+			return fmt.Errorf("restore locked import %q: %w", entry.Requested, err)
+		}
+	}
+	return nil
 }
 
-// LoadProject loads the required configuration and inventory, validates all
-// definitions and graphs, and honors the lock and cache without re-resolution.
-func LoadProject(ctx context.Context, options Options) (*Project, error) {
-	project, _, _, err := loadProject(ctx, options, true)
+// LoadProject loads local definitions and available locked inventories offline.
+func LoadProject(_ context.Context, options Options) (*Project, error) {
+	projectDir, err := projectDirectory(options)
 	if err != nil {
 		return nil, err
 	}
-	return project, nil
-}
-
-func loadProject(ctx context.Context, options Options, fetchMissing bool) (*Project, Lock, []Task, error) {
-	projectDir, err := projectDirectory(options)
-	if err != nil {
-		return nil, Lock{}, nil, err
-	}
 	config, err := readConfig(projectDir)
 	if err != nil {
-		return nil, Lock{}, nil, err
+		return nil, err
 	}
 	items, err := readInventory(filepath.Join(projectDir, inventoryFile))
 	if err != nil {
-		return nil, Lock{}, nil, err
+		return nil, err
 	}
-	remoteRefs := make([]string, 0)
+	var remoteRefs []string
 	for _, item := range items {
 		if item.task == nil && strings.HasPrefix(item.reference, "@@") {
 			remoteRefs = append(remoteRefs, item.reference)
 		}
 	}
-	lock := Lock{}
-	if len(remoteRefs) > 0 {
-		lock, err = readLock(projectDir)
-		if err != nil {
-			return nil, Lock{}, nil, err
-		}
-		if err := validateLockRefs(lock, remoteRefs); err != nil {
-			return nil, Lock{}, nil, err
-		}
+	lock, err := readLock(projectDir)
+	missingLock := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missingLock {
+		return nil, err
 	}
 	tasks := make(map[string]Task)
-	remoteIndex := 0
-	for _, item := range items {
-		if item.task != nil {
-			replaceTask(tasks, *item.task)
+	unavailable := make(map[string]string)
+	var incomplete, lockedRefs []string
+	if missingLock && len(remoteRefs) > 0 {
+		incomplete = append(incomplete, "remote inventories have no lock; run fetch")
+	}
+	for _, entry := range lock.Imports {
+		lockedRefs = append(lockedRefs, entry.Requested)
+		content, taskDir, err := readCache(projectDir, entry.Location)
+		if errors.Is(err, os.ErrNotExist) {
+			incomplete = append(incomplete, fmt.Sprintf("cache for %q is missing; run fetch --sync", entry.Requested))
+			for _, id := range entry.TaskIDs {
+				tasks[id] = Task{ID: id, Source: entry.Requested}
+				unavailable[id] = entry.Requested
+			}
 			continue
 		}
-		if strings.HasPrefix(item.reference, "@@") {
-			entry := lock.Imports[remoteIndex]
-			remoteIndex++
-			content, taskDir, err := readCache(projectDir, entry.Location)
-			if errors.Is(err, os.ErrNotExist) {
-				if !fetchMissing {
-					return nil, Lock{}, nil, fmt.Errorf("cache entry for %q is missing", item.reference)
-				}
-				if options.Provider == nil {
-					return nil, Lock{}, nil, fmt.Errorf("cache entry for %q is missing and no remote provider is configured", item.reference)
-				}
-				folder, fetchErr := options.Provider.FetchRemote(ctx, entry.Location)
-				err = fetchErr
-				if err != nil {
-					return nil, Lock{}, nil, fmt.Errorf("fetch locked import %q at %s: %w", item.reference, entry.Location.Revision, err)
-				}
-				if _, err := parseRemoteFolder(folder, item.reference); err != nil {
-					return nil, Lock{}, nil, err
-				}
-				taskDir, err = writeCache(projectDir, entry.Location, folder)
-				if err != nil {
-					return nil, Lock{}, nil, fmt.Errorf("cache locked import %q: %w", item.reference, err)
-				}
-				content = folder[remoteInventoryName(folder)].Content
-			} else if err != nil {
-				return nil, Lock{}, nil, fmt.Errorf("read cached import %q: %w", item.reference, err)
-			}
-			remoteTasks, err := parseImportedContent(content, item.reference)
-			if err != nil {
-				return nil, Lock{}, nil, err
-			}
-			for _, task := range remoteTasks {
-				task.dir = taskDir
-				replaceTask(tasks, task)
-			}
+		if err != nil {
+			return nil, fmt.Errorf("read cached import %q: %w", entry.Requested, err)
+		}
+		remoteTasks, err := parseImportedContent(content, entry.Requested)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Equal(taskIDs(remoteTasks), entry.TaskIDs) {
+			return nil, fmt.Errorf("locked task index for %q does not match cached inventory; run fetch", entry.Requested)
+		}
+		for _, task := range remoteTasks {
+			task.dir = taskDir
+			task.Source = entry.Requested
+			replaceTask(tasks, task)
+			delete(unavailable, task.ID)
+		}
+	}
+	for _, item := range items {
+		if item.task != nil || strings.HasPrefix(item.reference, "@@") {
 			continue
 		}
 		localTasks, err := loadLocalImport(item.reference, filepath.Join(projectDir, inventoryFile))
 		if err != nil {
-			return nil, Lock{}, nil, err
+			return nil, err
 		}
 		for _, task := range localTasks {
+			task.Source = item.reference
 			replaceTask(tasks, task)
+			delete(unavailable, task.ID)
 		}
 	}
 	for _, item := range items {
 		if item.task != nil {
-			replaceTask(tasks, *item.task)
+			task := *item.task
+			task.Source = inventoryFile
+			replaceTask(tasks, task)
+			delete(unavailable, task.ID)
+		}
+	}
+	if missingLock && len(remoteRefs) > 0 {
+		waves := make(map[string]bool)
+		for _, wave := range config.Waves {
+			waves[wave.ID] = true
+		}
+		for _, wave := range config.Waves {
+			for _, entry := range wave.Entries {
+				if _, exists := tasks[entry.ID]; !exists && !waves[entry.ID] {
+					tasks[entry.ID] = Task{ID: entry.ID}
+					unavailable[entry.ID] = "unlocked remote inventory"
+				}
+			}
 		}
 	}
 	if err := validateProject(config, tasks); err != nil {
-		return nil, Lock{}, nil, err
+		return nil, err
 	}
 	project := &Project{
 		Dir: projectDir, Config: config, Tasks: tasks, Defaults: config.Defaults,
-		Waves: make(map[string]Wave, len(config.Waves)),
+		Waves: make(map[string]Wave, len(config.Waves)), Incomplete: incomplete,
+		ManifestImports: remoteRefs, LockedImports: lockedRefs, Unavailable: unavailable,
+		unknownRemote: missingLock && len(remoteRefs) > 0,
 	}
 	for _, wave := range config.Waves {
 		project.Waves[wave.ID] = wave
 	}
-	return project, lock, nil, nil
+	return project, nil
+}
+
+func taskIDs(tasks []Task) []string {
+	ids := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		ids = append(ids, task.ID)
+	}
+	return ids
 }
 
 func appendProjectTasks(tasks map[string]Task, items []inventoryItem) error {
@@ -299,20 +336,21 @@ func validateLocation(location RemoteLocation) error {
 	return nil
 }
 
-func validateLockRefs(lock Lock, references []string) error {
+func validateLock(lock Lock) error {
 	if lock.Version != lockVersion {
-		return fmt.Errorf("%s has unsupported version %d", lockFile, lock.Version)
+		return fmt.Errorf("%s has unsupported version %d; run fetch", lockFile, lock.Version)
 	}
-	if len(lock.Imports) != len(references) {
-		return fmt.Errorf("%s does not match the current remote references; run RefreshLock", lockFile)
-	}
-	for i, reference := range references {
-		entry := lock.Imports[i]
-		if entry.Requested != reference {
-			return fmt.Errorf("%s import %d does not match %q; run RefreshLock", lockFile, i+1, reference)
+	for _, entry := range lock.Imports {
+		if entry.Requested == "" || entry.TaskIDs == nil {
+			return fmt.Errorf("%s has an invalid remote import or task index; run fetch", lockFile)
+		}
+		for _, id := range entry.TaskIDs {
+			if strings.TrimSpace(id) == "" {
+				return fmt.Errorf("%s has an empty task ID; run fetch", lockFile)
+			}
 		}
 		if err := validateLocation(entry.Location); err != nil {
-			return fmt.Errorf("%s import %q: %w", lockFile, reference, err)
+			return fmt.Errorf("%s import %q: %w", lockFile, entry.Requested, err)
 		}
 	}
 	return nil
@@ -322,6 +360,9 @@ func readLock(dir string) (Lock, error) {
 	var lock Lock
 	if err := decodeStrictFile(filepath.Join(dir, lockFile), &lock); err != nil {
 		return Lock{}, fmt.Errorf("remote imports require a valid %s: %w", lockFile, err)
+	}
+	if err := validateLock(lock); err != nil {
+		return Lock{}, err
 	}
 	return lock, nil
 }

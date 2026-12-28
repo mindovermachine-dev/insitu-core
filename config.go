@@ -146,7 +146,7 @@ func decodeTaskNode(node *yaml.Node) (Task, error) {
 		return Task{}, errors.New("task definition must be a mapping")
 	}
 	allowed := map[string]bool{
-		"id": true, "name": true, "command": true, "timeout": true, "die-on-error": true,
+		"id": true, "name": true, "command": true, "timeout": true, "die-on-error": true, "verbose": true,
 	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		if !allowed[node.Content[i].Value] {

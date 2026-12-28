@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 type entryOutcome struct {
@@ -19,6 +20,79 @@ type TaskObserver interface {
 	TaskFinished(TaskResult) error
 }
 
+// ExecutionOptions overrides task timeout or the error policy for a wave.
+type ExecutionOptions struct {
+	Timeout    time.Duration
+	DieOnError *bool
+	Verbose    bool
+}
+
+// ResolveTask returns an available task or an actionable offline error.
+func (p *Project) ResolveTask(id string) (Task, error) {
+	if p == nil {
+		return Task{}, errors.New("project is nil")
+	}
+	if source, missing := p.Unavailable[id]; missing {
+		return Task{}, fmt.Errorf("task %q requires unavailable %s; run fetch or fetch --sync", id, source)
+	}
+	task, exists := p.Tasks[id]
+	if !exists {
+		if p.unknownRemote {
+			return Task{}, fmt.Errorf("task %q is unknown and remote inventories are unlocked; run fetch", id)
+		}
+		return Task{}, fmt.Errorf("unknown task %q", id)
+	}
+	return task, nil
+}
+
+// SelectedTasks resolves every task in named waves before any execution.
+func (p *Project) SelectedTasks(names ...string) ([]Task, error) {
+	if p == nil {
+		return nil, errors.New("project is nil")
+	}
+	var tasks []Task
+	seen := make(map[string]bool)
+	visiting := make(map[string]bool)
+	var collect func(string) error
+	collect = func(id string) error {
+		if _, ok := p.Tasks[id]; ok {
+			task, err := p.ResolveTask(id)
+			if err != nil {
+				return err
+			}
+			if !seen[id] {
+				seen[id] = true
+				tasks = append(tasks, task)
+			}
+			return nil
+		}
+		wave, ok := p.Waves[id]
+		if !ok {
+			return fmt.Errorf("unknown wave or task %q", id)
+		}
+		if visiting[id] {
+			return fmt.Errorf("recursive wave inclusion involving %q", id)
+		}
+		visiting[id] = true
+		defer delete(visiting, id)
+		for _, entry := range wave.Entries {
+			if err := collect(entry.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, name := range names {
+		if _, ok := p.Waves[name]; !ok {
+			return nil, fmt.Errorf("unknown wave %q", name)
+		}
+		if err := collect(name); err != nil {
+			return nil, err
+		}
+	}
+	return tasks, nil
+}
+
 // RunTask executes one task independently in its inventory's working directory.
 func RunTask(ctx context.Context, project *Project, taskID string) ExecutionResult {
 	return RunTaskWithObserver(ctx, project, taskID, nil)
@@ -26,15 +100,23 @@ func RunTask(ctx context.Context, project *Project, taskID string) ExecutionResu
 
 // RunTaskWithObserver executes a task and reports its lifecycle to observer.
 func RunTaskWithObserver(ctx context.Context, project *Project, taskID string, observer TaskObserver) ExecutionResult {
-	if project == nil {
-		return ExecutionResult{Failures: []error{errors.New("project is nil")}}
+	return RunTaskWithOptions(ctx, project, taskID, observer, ExecutionOptions{})
+}
+
+// RunTaskWithOptions executes one task with an optional timeout override.
+func RunTaskWithOptions(ctx context.Context, project *Project, taskID string, observer TaskObserver, options ExecutionOptions) ExecutionResult {
+	task, err := project.ResolveTask(taskID)
+	if err != nil {
+		return ExecutionResult{Failures: []error{err}}
 	}
-	task, exists := project.Tasks[taskID]
-	if !exists {
-		return ExecutionResult{Failures: []error{fmt.Errorf("unknown task %q", taskID)}}
+	if options.Timeout < 0 {
+		return ExecutionResult{Failures: []error{errors.New("timeout must be greater than zero")}}
 	}
 	settings := withDefaults(mergeSettings(project.Defaults, taskSettings(task)))
-	return runOneTask(ctx, project.Dir, task, settings, observer)
+	if options.Timeout != 0 {
+		settings.Timeout = Duration(options.Timeout)
+	}
+	return runOneTask(ctx, project.Dir, task, settings, observer, options.Verbose)
 }
 
 // RunWaves executes named waves in argument order. A failed wave with effective
@@ -45,8 +127,13 @@ func RunWaves(ctx context.Context, project *Project, names ...string) ExecutionR
 
 // RunWavesWithObserver executes waves and reports task lifecycles to observer.
 func RunWavesWithObserver(ctx context.Context, project *Project, observer TaskObserver, names ...string) ExecutionResult {
-	if project == nil {
-		return ExecutionResult{Failures: []error{errors.New("project is nil")}}
+	return RunWavesWithOptions(ctx, project, observer, ExecutionOptions{}, names...)
+}
+
+// RunWavesWithOptions executes waves with an optional forced error policy.
+func RunWavesWithOptions(ctx context.Context, project *Project, observer TaskObserver, options ExecutionOptions, names ...string) ExecutionResult {
+	if _, err := project.SelectedTasks(names...); err != nil {
+		return ExecutionResult{Failures: []error{err}}
 	}
 	result := ExecutionResult{}
 	for _, name := range names {
@@ -56,7 +143,10 @@ func RunWavesWithObserver(ctx context.Context, project *Project, observer TaskOb
 			break
 		}
 		settings := withDefaults(mergeSettings(project.Defaults, wave.Settings))
-		waveResult := runWave(ctx, project, wave, settings, observer)
+		if options.DieOnError != nil {
+			settings.DieOnError = options.DieOnError
+		}
+		waveResult := runWave(ctx, project, wave, settings, observer, options)
 		result.Tasks = append(result.Tasks, waveResult.Tasks...)
 		result.Failures = append(result.Failures, waveResult.Failures...)
 		if waveResult.Failed() && *settings.DieOnError {
@@ -66,13 +156,13 @@ func RunWavesWithObserver(ctx context.Context, project *Project, observer TaskOb
 	return result
 }
 
-func runOneTask(ctx context.Context, dir string, task Task, settings Settings, observer TaskObserver) ExecutionResult {
+func runOneTask(ctx context.Context, dir string, task Task, settings Settings, observer TaskObserver, verbose bool) ExecutionResult {
 	if observer != nil {
 		if err := observer.TaskStarted(task); err != nil {
 			return ExecutionResult{Failures: []error{fmt.Errorf("observe start of task %q: %w", task.ID, err)}}
 		}
 	}
-	outcome := runCommand(ctx, dir, task, settings)
+	outcome := runCommand(ctx, dir, task, settings, verbose)
 	result := ExecutionResult{Tasks: []TaskResult{outcome}}
 	if outcome.Err != nil {
 		result.Failures = append(result.Failures, outcome.Err)
@@ -85,7 +175,7 @@ func runOneTask(ctx context.Context, dir string, task Task, settings Settings, o
 	return result
 }
 
-func runWave(ctx context.Context, project *Project, wave Wave, settings Settings, observer TaskObserver) ExecutionResult {
+func runWave(ctx context.Context, project *Project, wave Wave, settings Settings, observer TaskObserver, options ExecutionOptions) ExecutionResult {
 	count := len(wave.Entries)
 	outcomes := make([]entryOutcome, count)
 	done := make([]bool, count)
@@ -118,7 +208,10 @@ func runWave(ctx context.Context, project *Project, wave Wave, settings Settings
 		if task, ok := project.Tasks[entry.ID]; ok {
 			effective := mergeSettings(parent, taskSettings(task))
 			effective = withDefaults(mergeSettings(effective, entrySettings(entry)))
-			result := runOneTask(ctx, project.Dir, task, effective, observer)
+			if options.DieOnError != nil {
+				effective.DieOnError = options.DieOnError
+			}
+			result := runOneTask(ctx, project.Dir, task, effective, observer, options.Verbose)
 			return entryOutcome{result: result, err: result.Error(), die: *effective.DieOnError}
 		}
 		nested, ok := project.Waves[entry.ID]
@@ -128,7 +221,10 @@ func runWave(ctx context.Context, project *Project, wave Wave, settings Settings
 		}
 		effective := mergeSettings(parent, nested.Settings)
 		effective = withDefaults(mergeSettings(effective, entrySettings(entry)))
-		result := runWave(ctx, project, nested, effective, observer)
+		if options.DieOnError != nil {
+			effective.DieOnError = options.DieOnError
+		}
+		result := runWave(ctx, project, nested, effective, observer, options)
 		return entryOutcome{result: result, err: result.Error(), die: *effective.DieOnError}
 	}
 

@@ -811,3 +811,195 @@ func TestRunTaskIndependently(t *testing.T) {
 		t.Fatalf("unexpected standalone result: %#v", result)
 	}
 }
+
+func TestSyncRestoresLockedFoldersWithoutReadingManifest(t *testing.T) {
+	location := RemoteLocation{ProviderIdentity: "forge", InventoryIdentity: "jobs", Revision: "revision"}
+	folder := RemoteFolder{
+		inventoryFile: {Content: []byte("inventory:\n  - id: remote\n    command: echo ok\n")},
+		"data":        {Content: []byte("original")},
+	}
+	provider := &fakeProvider{
+		locations: map[string]RemoteLocation{"@@forge/jobs": location},
+		folders:   map[string]RemoteFolder{"revision": folder},
+	}
+	dir := writeProject(t, projectFiles("inventory:\n  - \"@@forge/jobs\"\n"))
+	options := Options{ProjectDir: dir, Provider: provider}
+	if err := RefreshLock(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, lockFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := cachePath(dir, location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		filepath.Join(cache, "content", "data"):  "changed",
+		filepath.Join(cache, "content", "extra"): "remove",
+		filepath.Join(dir, inventoryFile):        "invalid yaml: [",
+	} {
+		if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Sync(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, lockFile))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("sync changed lock: %s (%v)", after, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cache, "content", "data"))
+	if err != nil || string(data) != "original" {
+		t.Fatalf("sync did not restore modified file: %q (%v)", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "content", "extra")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sync did not remove extra file: %v", err)
+	}
+	if provider.resolves != 1 || provider.fetches != 2 {
+		t.Fatalf("sync resolved or failed to fetch: %d/%d", provider.resolves, provider.fetches)
+	}
+}
+
+func TestOfflineResolutionHonorsIndexedOverrides(t *testing.T) {
+	first := RemoteLocation{ProviderIdentity: "forge", InventoryIdentity: "first", Revision: "first"}
+	second := RemoteLocation{ProviderIdentity: "forge", InventoryIdentity: "second", Revision: "second"}
+	provider := &fakeProvider{
+		locations: map[string]RemoteLocation{"@@first": first, "@@second": second},
+		content: map[string][]byte{
+			"first":  []byte("inventory:\n  - id: safe\n    command: printf safe\n  - id: shared\n    command: printf first\n"),
+			"second": []byte("inventory:\n  - id: shared\n    command: printf second\n  - id: local-wins\n    command: printf remote\n"),
+		},
+	}
+	files := projectFiles("inventory:\n  - \"@local.yml\"\n  - \"@@first\"\n  - \"@@second\"\n")
+	files["local.yml"] = "inventory:\n  - id: local-wins\n    command: printf local\n"
+	files[configFile] = "waves:\n  - id: mixed\n    entries:\n      - id: safe\n      - id: shared\n"
+	dir := writeProject(t, files)
+	options := Options{ProjectDir: dir, Provider: provider}
+	if err := RefreshLock(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := cachePath(dir, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(cache, "content", inventoryFile)); err != nil {
+		t.Fatal(err)
+	}
+	project, err := LoadProject(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(project.Incomplete) == 0 || provider.fetches != 2 {
+		t.Fatalf("load fetched missing inventory or hid it: %#v, %d", project.Incomplete, provider.fetches)
+	}
+	for id, expected := range map[string]string{"safe": "safe", "local-wins": "local"} {
+		result := RunTask(context.Background(), project, id)
+		if result.Failed() || result.Tasks[0].Stdout != expected {
+			t.Fatalf("%s = %#v", id, result)
+		}
+	}
+	if result := RunTask(context.Background(), project, "shared"); !result.Failed() {
+		t.Fatal("unavailable later override must prevent execution")
+	}
+	if result := RunWaves(context.Background(), project, "mixed"); !result.Failed() || len(result.Tasks) != 0 {
+		t.Fatalf("wave should fail before running tasks: %#v", result)
+	}
+}
+
+func TestNoLockAllowsLocalExecutionAndReportsMissingRemotes(t *testing.T) {
+	files := projectFiles("inventory:\n  - \"@@extra\"\n  - id: local\n    command: printf local\n")
+	files[configFile] = "waves:\n  - id: local-wave\n    entries:\n      - id: local\n  - id: remote-wave\n    entries:\n      - id: remote\n"
+	dir := writeProject(t, files)
+	provider := &fakeProvider{}
+	project, err := LoadProject(context.Background(), Options{ProjectDir: dir, Provider: provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(project.Incomplete) == 0 || provider.fetches != 0 {
+		t.Fatalf("missing lock should be reported offline: %#v", project.Incomplete)
+	}
+	if result := RunWaves(context.Background(), project, "local-wave"); result.Failed() {
+		t.Fatalf("local wave failed: %v", result.Error())
+	}
+	if result := RunWaves(context.Background(), project, "remote-wave"); !result.Failed() {
+		t.Fatal("unavailable remote wave should fail")
+	}
+	if err := Sync(context.Background(), Options{ProjectDir: dir, Provider: provider}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sync without a lock should fail: %v", err)
+	}
+}
+
+func TestExecutionOverridesAndVerboseTranscript(t *testing.T) {
+	files := projectFiles("inventory:\n  - id: fail\n    command: exit 1\n    die-on-error: true\n  - id: output\n    command: \"printf a; printf b >&2; printf c\"\n    verbose: true\n")
+	files[configFile] = "waves:\n  - id: child\n    parallel: false\n    entries:\n      - id: fail\n      - id: output\n  - id: main\n    entries:\n      - id: child\n"
+	project, err := LoadProject(context.Background(), Options{ProjectDir: writeProject(t, files)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := false
+	result := RunWavesWithOptions(context.Background(), project, nil, ExecutionOptions{DieOnError: &allow}, "main")
+	if !result.Failed() || len(result.Tasks) != 2 || result.Tasks[1].Output != "abc" {
+		t.Fatalf("forced continuation or merged output incorrect: %#v", result)
+	}
+}
+
+func TestEmptyLockAndUnsupportedVersion(t *testing.T) {
+	dir := writeProject(t, projectFiles("inventory: []\n"))
+	options := Options{ProjectDir: dir}
+	if err := RefreshLock(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := readLock(dir)
+	if err != nil || len(lock.Imports) != 0 {
+		t.Fatalf("empty lock: %#v, %v", lock, err)
+	}
+	if err := Sync(context.Background(), options); err != nil {
+		t.Fatalf("sync empty lock: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, lockFile), []byte("version: 1\nimports: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadProject(context.Background(), options); err == nil || !strings.Contains(err.Error(), "run fetch") {
+		t.Fatalf("old lock must require refresh: %v", err)
+	}
+}
+
+func TestSyncRejectsInconsistentTaskIndex(t *testing.T) {
+	location := RemoteLocation{ProviderIdentity: "forge", InventoryIdentity: "jobs", Revision: "revision"}
+	provider := &fakeProvider{
+		locations: map[string]RemoteLocation{"@@jobs": location},
+		content:   map[string][]byte{"revision": []byte("inventory:\n  - id: original\n    command: echo ok\n")},
+	}
+	dir := writeProject(t, projectFiles("inventory:\n  - \"@@jobs\"\n"))
+	options := Options{ProjectDir: dir, Provider: provider}
+	if err := RefreshLock(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, lockFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.content["revision"] = []byte("inventory:\n  - id: different\n    command: echo changed\n")
+	if err := Sync(context.Background(), options); err == nil || !strings.Contains(err.Error(), "task index") {
+		t.Fatalf("expected index mismatch: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, lockFile))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("mismatch changed lock: %v", err)
+	}
+}
+
+func TestTaskTimeoutOverride(t *testing.T) {
+	dir := writeProject(t, projectFiles("inventory:\n  - id: slow\n    command: sleep 2\n    timeout: 2s\n"))
+	project, err := LoadProject(context.Background(), Options{ProjectDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := RunTaskWithOptions(context.Background(), project, "slow", nil, ExecutionOptions{Timeout: 20 * time.Millisecond})
+	if !result.Failed() || !strings.Contains(result.Error().Error(), "timed out") {
+		t.Fatalf("timeout override: %#v", result)
+	}
+}

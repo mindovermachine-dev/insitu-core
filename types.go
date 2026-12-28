@@ -54,6 +54,8 @@ type Task struct {
 	Command    string   `yaml:"command" json:"command"`
 	Timeout    Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	DieOnError *bool    `yaml:"die-on-error,omitempty" json:"die-on-error,omitempty"`
+	Verbose    bool     `yaml:"verbose,omitempty" json:"verbose,omitempty"`
+	Source     string   `yaml:"-" json:"-"`
 	dir        string
 }
 
@@ -130,6 +132,14 @@ type Project struct {
 	Tasks    map[string]Task
 	Waves    map[string]Wave
 	Defaults Settings
+	// Incomplete lists unavailable remote imports or an absent remote lock.
+	Incomplete []string
+	// ManifestImports and LockedImports expose remote configuration drift.
+	ManifestImports []string
+	LockedImports   []string
+	// Unavailable maps indexed task IDs to the import needed to execute them.
+	Unavailable   map[string]string
+	unknownRemote bool
 }
 
 // TaskResult describes one attempted shell command.
@@ -141,6 +151,7 @@ type TaskResult struct {
 	ExitCode  int
 	Stdout    string
 	Stderr    string
+	Output    string
 	Err       error
 }
 
@@ -162,7 +173,7 @@ func (r ExecutionResult) Error() error {
 	return errors.Join(r.Failures...)
 }
 
-func runCommand(ctx context.Context, dir string, task Task, settings Settings) TaskResult {
+func runCommand(ctx context.Context, dir string, task Task, settings Settings, verbose bool) TaskResult {
 	timeout := duration(settings.Timeout)
 	if timeout == 0 {
 		timeout = duration(task.Timeout)
@@ -180,13 +191,19 @@ func runCommand(ctx context.Context, dir string, task Task, settings Settings) T
 	}
 	command.Dir = dir
 	configureProcess(command)
-	var stdout, stderr bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = &stderr
+	var stdout, stderr, combined bytes.Buffer
+	if verbose || task.Verbose {
+		command.Stdout = &combined
+		command.Stderr = &combined
+	} else {
+		command.Stdout = &stdout
+		command.Stderr = &stderr
+	}
 	err := command.Run()
 	result.Duration = time.Since(result.StartedAt)
 	result.Stdout = stdout.String()
 	result.Stderr = stderr.String()
+	result.Output = combined.String()
 	result.ExitCode = 0
 	if err != nil {
 		result.Err = fmt.Errorf("task %q command %q failed: %w", task.ID, task.Command, err)
@@ -203,3 +220,11 @@ func runCommand(ctx context.Context, dir string, task Task, settings Settings) T
 }
 
 func duration(value Duration) time.Duration { return time.Duration(value) }
+
+// TaskDirectory returns the working directory for a task.
+func (p *Project) TaskDirectory(task Task) string {
+	if task.dir != "" {
+		return task.dir
+	}
+	return p.Dir
+}

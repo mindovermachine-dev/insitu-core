@@ -53,12 +53,14 @@ Local `@` paths are relative to `insitu.inventory.yml` unless absolute. `~/` and
 `${NAME}` are expanded. Missing variables, unsupported shell expansion, and
 invalid files are errors. Imported files contain only an `inventory` sequence
 of task definitions; they cannot import other files or define defaults or
-waves. Imports are processed in declaration order, followed by project task
-mappings. A later definition replaces an earlier task as a whole. Every
-definition is validated, including definitions that are replaced.
+waves. Locked remote imports are loaded first, followed by local imports and
+then project task mappings. Within each group, later definitions replace
+earlier tasks as a whole. Every available definition is validated, including
+definitions that are replaced.
 
 Tasks require nonempty `id` and `command`; `name`, `timeout`, and
-`die-on-error` are optional. A task command is not run while loading
+`die-on-error` are optional. `verbose: true` requests combined command output.
+A task command is not run while loading
 configuration or refreshing imports.
 
 ## Public Go API
@@ -85,13 +87,16 @@ extension.
 The core operations accept `insitu.Options{ProjectDir, Provider}`:
 
 - `insitu.RefreshLock(ctx, options)` resolves every remote reference again,
-  validates and caches content, then atomically writes
-  `insitu.inventory.lock`.
-- `insitu.Sync(ctx, options)` verifies references against the existing lock and
-  fetches only cache entries that are missing. It never updates the lock.
-- `insitu.LoadProject(ctx, options)` loads and validates the inventory and graph.
-  It uses cached locked content offline, or fetches a missing locked entry
-  without resolving a newer revision.
+  validates and caches content, then atomically writes `insitu.inventory.lock`,
+  including for projects without remote imports.
+- `insitu.Sync(ctx, options)` reads only the existing lock and restores each
+  locked folder from its immutable revision. It never updates the lock.
+- `insitu.LoadProject(ctx, options)` loads available locked content offline,
+  followed by local content, and validates the graph. It never fetches.
+  `Project.Incomplete` describes unavailable imports; `ResolveTask` and
+  `SelectedTasks` reject selections that may depend on them. Local tasks can
+  still run without a lock, and `ManifestImports` and `LockedImports` expose
+  differences without changing the selected remote imports.
 - `insitu.RunWaves(ctx, project, names...)` runs the named waves in argument
   order. `insitu.RunTask(ctx, project, id)` runs a task independently.
 - `insitu.RunWavesWithObserver(ctx, project, observer, names...)` and
@@ -100,25 +105,32 @@ The core operations accept `insitu.Options{ProjectDir, Provider}`:
   methods may run concurrently and must synchronize shared state. A start
   observer error prevents that task from running; any observer error is
   included in the execution failures.
+- `insitu.RunTaskWithOptions` accepts a timeout override;
+  `insitu.RunWavesWithOptions` accepts a forced error policy for all nested
+  entries. Both accept an observer and a verbosity override.
 
 Execution returns `insitu.ExecutionResult`, including each command, exit code,
-output, duration, and all observed failures. Continued execution after an
-allowed failure does not turn the overall result into success.
+output, duration, and all observed failures. Verbose commands combine stdout
+and stderr in observed order in `TaskResult.Output`; otherwise the streams are
+available separately in `Stdout` and `Stderr`. Continued execution after an
+allowed failure does not turn the overall result into success. When a parallel
+wave stops on failure, already-running tasks finish.
 
 ## Lock and cache
 
-Projects with remote references require `insitu.inventory.lock`. Each entry
+Each entry in `insitu.inventory.lock` version 2
 records the requested reference and its provider identity, inventory identity,
-selected folder, and immutable revision. Refresh leaves an existing lock
-untouched unless every remote import validates. Complete inventory folders are
-stored by identity and revision in `.insitu.cache/`. Sync can restore missing
-files from the locked revision. Single-file caches from earlier versions are
-not reused; run sync or refresh with a folder-capable provider to populate the
-new cache. On first creation, the cache contains a `.gitignore` with `*`; an
-existing cache directory is not modified.
+selected folder, immutable revision, and task IDs. Older lock versions require
+an explicit refresh. Refresh leaves an existing lock untouched unless every
+remote import validates. Complete inventory folders are stored by identity
+and revision in `.insitu.cache/`. Sync restores modified or missing files and
+removes extra files from each selected folder while preserving unrelated
+cached revisions. On first creation, the cache contains a `.gitignore` with
+`*`; an existing cache directory is not modified.
 
 Local-only projects do not require a lock, cache, provider, or network access.
-The lock pins the selected version; cache reuse does not contact the resolver.
+The lock selects the active remote imports even if the manifest changes; cache
+reuse does not contact the provider.
 
 ## Development and checks
 

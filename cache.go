@@ -254,3 +254,64 @@ func writeCache(dir string, location RemoteLocation, folder RemoteFolder) (strin
 	}
 	return filepath.Join(entry, "content"), nil
 }
+
+func restoreCache(dir string, location RemoteLocation, folder RemoteFolder) error {
+	entry, err := cachePath(dir, location)
+	if err != nil {
+		return err
+	}
+	if _, err := parseRemoteFolder(folder, location.InventoryIdentity); err != nil {
+		return err
+	}
+	for _, directory := range []string{filepath.Join(dir, cacheDir), filepath.Join(dir, cacheDir, "imports")} {
+		if err := checkCacheDirectory(directory); errors.Is(err, os.ErrNotExist) {
+			_, err = writeCache(dir, location, folder)
+			return err
+		} else if err != nil {
+			return err
+		}
+	}
+	if err := checkCacheDirectory(entry); errors.Is(err, os.ErrNotExist) {
+		_, err = writeCache(dir, location, folder)
+		return err
+	} else if err != nil {
+		return err
+	}
+	if _, _, err := readCache(dir, location); err == nil {
+		previous, _, err := readRegularFile(filepath.Join(entry, "manifest.json"))
+		if err != nil {
+			return err
+		}
+		next, err := cacheManifest(folder)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(previous, next) {
+			return fmt.Errorf("cache identity collision at %s", entry)
+		}
+	}
+	parent := filepath.Dir(entry)
+	if err := checkCacheDirectory(parent); err != nil {
+		return err
+	}
+	backup, err := os.MkdirTemp(parent, ".insitu-backup-*")
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(backup); err != nil {
+		return err
+	}
+	if err := os.Rename(entry, backup); err != nil {
+		return err
+	}
+	if _, err := writeCache(dir, location, folder); err != nil {
+		if restoreErr := os.Rename(backup, entry); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("restore cache backup %q: %w", backup, restoreErr))
+		}
+		return err
+	}
+	if err := os.RemoveAll(backup); err != nil {
+		return fmt.Errorf("remove cache backup %q: %w", backup, err)
+	}
+	return nil
+}
