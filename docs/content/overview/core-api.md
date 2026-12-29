@@ -59,9 +59,26 @@ earlier tasks as a whole. Every available definition is validated, including
 definitions that are replaced.
 
 Tasks require nonempty `id` and `command`; `name`, `timeout`, and
-`die-on-error` are optional. `verbose: true` requests combined command output.
-A task command is not run while loading
-configuration or refreshing imports.
+`die-on-error` are optional. `verbose: true` is a hint that asks the caller to
+show the output of a task even when it succeeds. A task command is not run while
+loading configuration or refreshing imports.
+
+## Working directory and `?/`
+
+Every task runs in the project directory, `Project.Dir`, wherever its inventory
+is stored. Core loads `Project.Dir` from `Options.ProjectDir`; a caller may
+change it before execution, for example to run tasks in the directory it was
+started from.
+
+`?/` in a command means "the folder of the inventory that defines this task",
+for example `command: ?/scripts/check.sh`. Core replaces it with that folder's
+absolute path while loading the project: the cached folder of a remote import,
+the folder of a locally imported file, or the folder of
+`insitu.inventory.yml`. It is replaced at the start of the command, or after
+whitespace, `'`, `"`, `` ` ``, `=`, `(`, `;`, `|`, `&`, `<`, or `>`. Quote it
+when the folder may contain spaces: `"?/check.sh"`. The marker works only in
+inventory commands. A script finds its own neighbors with `$(dirname "$0")`.
+`./`, `../`, and `~/` keep their usual shell meaning.
 
 ## Public Go API
 
@@ -107,26 +124,35 @@ The core operations accept `insitu.Options{ProjectDir, Provider}`:
   included in the execution failures.
 - `insitu.RunTaskWithOptions` accepts a timeout override;
   `insitu.RunWavesWithOptions` accepts a forced error policy for all nested
-  entries. Both accept an observer and a verbosity override.
+  entries. Both accept an observer.
 
 Execution returns `insitu.ExecutionResult`, including each command, exit code,
-output, duration, and all observed failures. Verbose commands combine stdout
-and stderr in observed order in `TaskResult.Output`; otherwise the streams are
-available separately in `Stdout` and `Stderr`. Continued execution after an
-allowed failure does not turn the overall result into success. When a parallel
-wave stops on failure, already-running tasks finish.
+output, duration, and all observed failures. `TaskResult.Output` holds stdout
+and stderr combined in the observed order. Core prints nothing; the caller
+decides which output to show. Continued execution after an allowed failure does
+not turn the overall result into success. When a parallel wave stops on failure,
+already-running tasks finish.
 
 ## Lock and cache
 
-Each entry in `insitu.inventory.lock` version 2
-records the requested reference and its provider identity, inventory identity,
-selected folder, immutable revision, and task IDs. Older lock versions require
-an explicit refresh. Refresh leaves an existing lock untouched unless every
-remote import validates. Complete inventory folders are stored by identity
-and revision in `.insitu.cache/`. Sync restores modified or missing files and
-removes extra files from each selected folder while preserving unrelated
-cached revisions. On first creation, the cache contains a `.gitignore` with
-`*`; an existing cache directory is not modified.
+Each entry in `insitu.inventory.lock` version 3 records the requested reference
+and its provider identity, inventory identity, selected folder, immutable
+revision, task IDs, and the SHA-256 digest and executable bit of every file.
+Older lock versions require an explicit refresh. Refresh leaves an existing lock
+and cache untouched unless every remote import validates.
+
+Inventory folders are cached in a readable layout without the revision:
+
+```text
+.insitu.cache/<provider>/<owner>/<repository>/<inventory>/
+```
+
+Provider and repository names are lower-cased. A project can therefore use only
+one revision of an inventory, and two imports may not nest. A cached folder
+whose listed files are missing or differ from the lock is not used; `Sync`
+replaces the folder with the locked content, removing extra files, and fails if
+the fetched content does not match the lock. On first creation, the cache
+contains a `.gitignore` with `*`; an existing cache directory is not modified.
 
 Local-only projects do not require a lock, cache, provider, or network access.
 The lock selects the active remote imports even if the manifest changes; cache
@@ -173,10 +199,10 @@ depends on this core issue being delivered and a core version being published.
 ## Trust boundaries
 
 Loading, validating, refreshing, and syncing never execute task commands.
-Running a task executes its configured command using `sh -c`. Project and
-local-import tasks run in the project directory; remote-import tasks run in
-their cached inventory folder, where relative paths can access its files.
-Commands can modify that folder, so later loads report changed cached files.
+Running a task executes its configured command using `sh -c` in the project
+directory, including tasks from remote imports, so they can read and change the
+project. Remote commands reach their own cached files with `?/`; if they modify
+those files, later loads report the cache as stale.
 Project configuration and imported inventory are trusted code.
 Local imports can name absolute paths and are not restricted to the project
 directory. Remote providers are responsible for authenticating and retrieving

@@ -24,7 +24,6 @@ type TaskObserver interface {
 type ExecutionOptions struct {
 	Timeout    time.Duration
 	DieOnError *bool
-	Verbose    bool
 }
 
 // ResolveTask returns an available task or an actionable offline error.
@@ -93,7 +92,7 @@ func (p *Project) SelectedTasks(names ...string) ([]Task, error) {
 	return tasks, nil
 }
 
-// RunTask executes one task independently in its inventory's working directory.
+// RunTask executes one task independently in the project directory.
 func RunTask(ctx context.Context, project *Project, taskID string) ExecutionResult {
 	return RunTaskWithObserver(ctx, project, taskID, nil)
 }
@@ -116,7 +115,7 @@ func RunTaskWithOptions(ctx context.Context, project *Project, taskID string, ob
 	if options.Timeout != 0 {
 		settings.Timeout = Duration(options.Timeout)
 	}
-	return runOneTask(ctx, project.Dir, task, settings, observer, options.Verbose)
+	return runOneTask(ctx, project.Dir, task, settings, observer)
 }
 
 // RunWaves executes named waves in argument order. A failed wave with effective
@@ -156,13 +155,13 @@ func RunWavesWithOptions(ctx context.Context, project *Project, observer TaskObs
 	return result
 }
 
-func runOneTask(ctx context.Context, dir string, task Task, settings Settings, observer TaskObserver, verbose bool) ExecutionResult {
+func runOneTask(ctx context.Context, dir string, task Task, settings Settings, observer TaskObserver) ExecutionResult {
 	if observer != nil {
 		if err := observer.TaskStarted(task); err != nil {
 			return ExecutionResult{Failures: []error{fmt.Errorf("observe start of task %q: %w", task.ID, err)}}
 		}
 	}
-	outcome := runCommand(ctx, dir, task, settings, verbose)
+	outcome := runCommand(ctx, dir, task, settings)
 	result := ExecutionResult{Tasks: []TaskResult{outcome}}
 	if outcome.Err != nil {
 		result.Failures = append(result.Failures, outcome.Err)
@@ -211,7 +210,7 @@ func runWave(ctx context.Context, project *Project, wave Wave, settings Settings
 			if options.DieOnError != nil {
 				effective.DieOnError = options.DieOnError
 			}
-			result := runOneTask(ctx, project.Dir, task, effective, observer, options.Verbose)
+			result := runOneTask(ctx, project.Dir, task, effective, observer)
 			return entryOutcome{result: result, err: result.Error(), die: *effective.DieOnError}
 		}
 		nested, ok := project.Waves[entry.ID]

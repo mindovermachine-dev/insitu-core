@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -56,7 +57,6 @@ type Task struct {
 	DieOnError *bool    `yaml:"die-on-error,omitempty" json:"die-on-error,omitempty"`
 	Verbose    bool     `yaml:"verbose,omitempty" json:"verbose,omitempty"`
 	Source     string   `yaml:"-" json:"-"`
-	dir        string
 }
 
 // Entry references one task or wave. Needs are IDs of sibling entries.
@@ -149,10 +149,9 @@ type TaskResult struct {
 	StartedAt time.Time
 	Duration  time.Duration
 	ExitCode  int
-	Stdout    string
-	Stderr    string
-	Output    string
-	Err       error
+	// Output holds stdout and stderr as one stream, in the order written.
+	Output string
+	Err    error
 }
 
 // ExecutionResult contains task outcomes and all failures observed while
@@ -173,7 +172,7 @@ func (r ExecutionResult) Error() error {
 	return errors.Join(r.Failures...)
 }
 
-func runCommand(ctx context.Context, dir string, task Task, settings Settings, verbose bool) TaskResult {
+func runCommand(ctx context.Context, dir string, task Task, settings Settings) TaskResult {
 	timeout := duration(settings.Timeout)
 	if timeout == 0 {
 		timeout = duration(task.Timeout)
@@ -186,24 +185,14 @@ func runCommand(ctx context.Context, dir string, task Task, settings Settings, v
 
 	result := TaskResult{Task: task.ID, Command: task.Command, StartedAt: time.Now()}
 	command := exec.CommandContext(runCtx, "sh", "-c", task.Command)
-	if task.dir != "" {
-		dir = task.dir
-	}
 	command.Dir = dir
 	configureProcess(command)
-	var stdout, stderr, combined bytes.Buffer
-	if verbose || task.Verbose {
-		command.Stdout = &combined
-		command.Stderr = &combined
-	} else {
-		command.Stdout = &stdout
-		command.Stderr = &stderr
-	}
+	var output bytes.Buffer
+	command.Stdout = &output
+	command.Stderr = &output
 	err := command.Run()
 	result.Duration = time.Since(result.StartedAt)
-	result.Stdout = stdout.String()
-	result.Stderr = stderr.String()
-	result.Output = combined.String()
+	result.Output = output.String()
 	result.ExitCode = 0
 	if err != nil {
 		result.Err = fmt.Errorf("task %q command %q failed: %w", task.ID, task.Command, err)
@@ -221,10 +210,23 @@ func runCommand(ctx context.Context, dir string, task Task, settings Settings, v
 
 func duration(value Duration) time.Duration { return time.Duration(value) }
 
-// TaskDirectory returns the working directory for a task.
-func (p *Project) TaskDirectory(task Task) string {
-	if task.dir != "" {
-		return task.dir
+// TaskDirectory returns the working directory for a task. Every task runs in
+// the project directory, wherever its inventory is stored.
+func (p *Project) TaskDirectory(Task) string { return p.Dir }
+
+// expandFolderMarker replaces "?/" at the start of a shell word with the folder
+// of the inventory that defines the command.
+func expandFolderMarker(command, folder string) string {
+	const wordStart = " \t\r\n'\"=(;|&<>`"
+	folder = strings.TrimSuffix(folder, "/") + "/"
+	var expanded strings.Builder
+	for i := 0; i < len(command); i++ {
+		if strings.HasPrefix(command[i:], "?/") && (i == 0 || strings.IndexByte(wordStart, command[i-1]) >= 0) {
+			expanded.WriteString(folder)
+			i++
+			continue
+		}
+		expanded.WriteByte(command[i])
 	}
-	return p.Dir
+	return expanded.String()
 }

@@ -1,10 +1,8 @@
 package insitu
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,10 +12,12 @@ import (
 	"strings"
 )
 
-type cachedFile struct {
-	Digest     string `json:"digest"`
-	Executable bool   `json:"executable"`
+type lockedFile struct {
+	Digest     string `yaml:"digest" json:"digest"`
+	Executable bool   `yaml:"executable,omitempty" json:"executable,omitempty"`
 }
+
+var errCacheMismatch = errors.New("cache does not match the lock")
 
 func validateRemoteFolder(folder RemoteFolder) error {
 	if remoteInventoryName(folder) == "" {
@@ -36,7 +36,7 @@ func validateRemoteFolder(folder RemoteFolder) error {
 	return nil
 }
 
-func remoteInventoryName(folder RemoteFolder) string {
+func remoteInventoryName[V any](folder map[string]V) string {
 	if _, ok := folder[inventoryFile]; ok {
 		return inventoryFile
 	}
@@ -53,12 +53,71 @@ func parseRemoteFolder(folder RemoteFolder, reference string) ([]Task, error) {
 	return parseImportedContent(folder[remoteInventoryName(folder)].Content, reference)
 }
 
+func lockedFiles(folder RemoteFolder) map[string]lockedFile {
+	files := make(map[string]lockedFile, len(folder))
+	for name, file := range folder {
+		digest := sha256.Sum256(file.Content)
+		files[name] = lockedFile{Digest: hex.EncodeToString(digest[:]), Executable: file.Executable}
+	}
+	return files
+}
+
+func validateLockedFiles(files map[string]lockedFile) error {
+	names := make(RemoteFolder, len(files))
+	for name := range files {
+		names[name] = RemoteFile{}
+	}
+	if err := validateRemoteFolder(names); err != nil {
+		return fmt.Errorf("invalid file list (run fetch): %w", err)
+	}
+	return nil
+}
+
+// cacheParts returns the readable folder of a location below the cache root:
+// provider, lower-cased repository path, and inventory name.
+func cacheParts(location RemoteLocation) ([]string, error) {
+	repository, name, _ := strings.Cut(location.InventoryIdentity, ":")
+	parts := strings.Split(strings.ToLower(location.ProviderIdentity+"/"+repository), "/")
+	if name != "" {
+		parts = append(parts, strings.Split(name, "/")...)
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\:\x00") {
+			return nil, fmt.Errorf("identity %q cannot be used as a cache path", location.InventoryIdentity)
+		}
+	}
+	return parts, nil
+}
+
 func cachePath(dir string, location RemoteLocation) (string, error) {
 	if err := validateLocation(location); err != nil {
 		return "", err
 	}
-	key := sha256.Sum256([]byte(location.ProviderIdentity + "\x00" + location.InventoryIdentity + "\x00" + location.Revision))
-	return filepath.Join(dir, cacheDir, "imports", hex.EncodeToString(key[:])+".folder"), nil
+	parts, err := cacheParts(location)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(append([]string{dir, cacheDir}, parts...)...), nil
+}
+
+// validateCacheLayout rejects imports that would share or nest cache folders.
+func validateCacheLayout(lock Lock) error {
+	locations := make(map[string]RemoteLocation, len(lock.Imports))
+	for _, entry := range lock.Imports {
+		parts, err := cacheParts(entry.Location)
+		if err != nil {
+			return err
+		}
+		key := strings.Join(parts, "/")
+		for other, location := range locations {
+			same := key == other && location == entry.Location
+			if !same && (key == other || strings.HasPrefix(key, other+"/") || strings.HasPrefix(other, key+"/")) {
+				return fmt.Errorf("imports of %q and %q need the same cache folder; a project can use one revision of an inventory", location.InventoryIdentity, entry.Location.InventoryIdentity)
+			}
+		}
+		locations[key] = entry.Location
+	}
+	return nil
 }
 
 func checkCacheDirectory(dir string) error {
@@ -68,6 +127,36 @@ func checkCacheDirectory(dir string) error {
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("cache path %q must be a real directory", dir)
+	}
+	return nil
+}
+
+// checkCacheDirectories checks root and each directory below it, so that no
+// symlink can redirect the cache.
+func checkCacheDirectories(root string, parts []string) error {
+	current := root
+	if err := checkCacheDirectory(current); err != nil {
+		return err
+	}
+	for _, part := range parts {
+		current = filepath.Join(current, part)
+		if err := checkCacheDirectory(current); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func makeCacheDirectories(root string, parts []string) error {
+	current := root
+	for _, part := range parts {
+		current = filepath.Join(current, part)
+		if err := os.Mkdir(current, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := checkCacheDirectory(current); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -84,234 +173,108 @@ func readRegularFile(name string) ([]byte, os.FileMode, error) {
 	return data, info.Mode(), err
 }
 
-func cacheManifest(folder RemoteFolder) ([]byte, error) {
-	if err := validateRemoteFolder(folder); err != nil {
-		return nil, err
-	}
-	manifest := make(map[string]cachedFile, len(folder))
-	for name, file := range folder {
-		digest := sha256.Sum256(file.Content)
-		manifest[name] = cachedFile{Digest: hex.EncodeToString(digest[:]), Executable: file.Executable}
-	}
-	return json.Marshal(manifest)
-}
-
-func readCache(dir string, location RemoteLocation) ([]byte, string, error) {
-	entry, err := cachePath(dir, location)
+// readCache verifies a cached folder against the lock. It returns the
+// inventory document and the folder that holds it.
+func readCache(dir string, entry LockEntry) ([]byte, string, error) {
+	folder, err := cachePath(dir, entry.Location)
 	if err != nil {
 		return nil, "", err
 	}
-	for _, directory := range []string{filepath.Join(dir, cacheDir), filepath.Join(dir, cacheDir, "imports"), entry, filepath.Join(entry, "content")} {
-		if err := checkCacheDirectory(directory); err != nil {
+	parts, err := cacheParts(entry.Location)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := checkCacheDirectories(filepath.Join(dir, cacheDir), parts); err != nil {
+		return nil, "", err
+	}
+	inventoryName := remoteInventoryName(entry.Files)
+	var inventory []byte
+	for name, expected := range entry.Files {
+		fileParts := strings.Split(name, "/")
+		if err := checkCacheDirectories(folder, fileParts[:len(fileParts)-1]); err != nil {
 			return nil, "", err
 		}
-	}
-	data, _, err := readRegularFile(filepath.Join(entry, "manifest.json"))
-	if err != nil {
-		return nil, "", err
-	}
-	var manifest map[string]cachedFile
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return nil, "", fmt.Errorf("invalid cache manifest: %w", err)
-	}
-	names := make(RemoteFolder, len(manifest))
-	for name := range manifest {
-		names[name] = RemoteFile{}
-	}
-	if err := validateRemoteFolder(names); err != nil {
-		return nil, "", fmt.Errorf("invalid cache manifest: %w", err)
-	}
-	inventoryName := remoteInventoryName(names)
-	contentDir := filepath.Join(entry, "content")
-	var inventory []byte
-	for name, expected := range manifest {
-		parent := contentDir
-		parts := strings.Split(name, "/")
-		for _, part := range parts[:len(parts)-1] {
-			parent = filepath.Join(parent, part)
-			if err := checkCacheDirectory(parent); err != nil {
-				return nil, "", err
-			}
-		}
-		content, mode, err := readRegularFile(filepath.Join(parent, parts[len(parts)-1]))
+		content, mode, err := readRegularFile(filepath.Join(folder, filepath.FromSlash(name)))
 		if err != nil {
 			return nil, "", err
 		}
 		digest := sha256.Sum256(content)
 		if hex.EncodeToString(digest[:]) != expected.Digest || (mode&0o111 != 0) != expected.Executable {
-			return nil, "", fmt.Errorf("cache file %q differs from its manifest", name)
+			return nil, "", fmt.Errorf("%w: file %q differs", errCacheMismatch, name)
 		}
 		if name == inventoryName {
 			inventory = content
 		}
 	}
-	return inventory, contentDir, nil
+	return inventory, folder, nil
 }
 
-func mkdirCachePath(root, name string) (string, error) {
-	parent := root
-	parts := strings.Split(name, "/")
-	for _, part := range parts[:len(parts)-1] {
-		parent = filepath.Join(parent, part)
-		if err := os.Mkdir(parent, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-		if err := checkCacheDirectory(parent); err != nil {
-			return "", err
-		}
-	}
-	return filepath.Join(parent, parts[len(parts)-1]), nil
-}
-
-func writeCacheFiles(contentDir string, folder RemoteFolder) error {
+func writeCacheFiles(dir string, folder RemoteFolder) error {
 	for name, file := range folder {
-		filename, err := mkdirCachePath(contentDir, name)
-		if err != nil {
-			return err
-		}
-		if existing, mode, err := readRegularFile(filename); err == nil {
-			if !bytes.Equal(existing, file.Content) || (mode&0o111 != 0) != file.Executable {
-				return fmt.Errorf("cache identity collision at %s", filename)
-			}
-			continue
-		} else if !errors.Is(err, os.ErrNotExist) {
+		parts := strings.Split(name, "/")
+		if err := makeCacheDirectories(dir, parts[:len(parts)-1]); err != nil {
 			return err
 		}
 		mode := os.FileMode(0o644)
 		if file.Executable {
 			mode = 0o755
 		}
-		if err := atomicWrite(filename, file.Content, mode); err != nil {
+		if err := atomicWrite(filepath.Join(dir, filepath.FromSlash(name)), file.Content, mode); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// writeCache replaces the cached folder of a location with the given files.
 func writeCache(dir string, location RemoteLocation, folder RemoteFolder) (string, error) {
 	entry, err := cachePath(dir, location)
 	if err != nil {
 		return "", err
 	}
-	if _, err := parseRemoteFolder(folder, location.InventoryIdentity); err != nil {
+	parts, err := cacheParts(location)
+	if err != nil {
 		return "", err
 	}
-	manifest, err := cacheManifest(folder)
-	if err != nil {
+	if _, err := parseRemoteFolder(folder, location.InventoryIdentity); err != nil {
 		return "", err
 	}
 	root := filepath.Join(dir, cacheDir)
 	if _, err := ensureCacheDir(root); err != nil {
 		return "", err
 	}
-	imports := filepath.Join(root, "imports")
-	if err := os.Mkdir(imports, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := makeCacheDirectories(root, parts[:len(parts)-1]); err != nil {
 		return "", err
 	}
-	if err := checkCacheDirectory(imports); err != nil {
-		return "", err
-	}
-	if err := checkCacheDirectory(entry); err == nil {
-		previous, _, err := readRegularFile(filepath.Join(entry, "manifest.json"))
-		if err != nil {
-			return "", err
-		}
-		if !bytes.Equal(previous, manifest) {
-			return "", fmt.Errorf("cache identity collision at %s", entry)
-		}
-		contentDir := filepath.Join(entry, "content")
-		if err := os.Mkdir(contentDir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-		if err := checkCacheDirectory(contentDir); err != nil {
-			return "", err
-		}
-		if err := writeCacheFiles(contentDir, folder); err != nil {
-			return "", err
-		}
-		_, contentDir, err = readCache(dir, location)
-		return contentDir, err
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	staging, err := os.MkdirTemp(imports, ".insitu-folder-*")
+	staging, err := os.MkdirTemp(root, ".insitu-staging-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(staging)
-	contentDir := filepath.Join(staging, "content")
-	if err := os.Mkdir(contentDir, 0o755); err != nil {
+	if err := os.Chmod(staging, 0o755); err != nil {
 		return "", err
 	}
-	if err := writeCacheFiles(contentDir, folder); err != nil {
+	if err := writeCacheFiles(staging, folder); err != nil {
 		return "", err
 	}
-	if err := atomicWrite(filepath.Join(staging, "manifest.json"), manifest, 0o644); err != nil {
+	backup := staging + "-previous"
+	replaced := false
+	if err := checkCacheDirectory(entry); err == nil {
+		if err := os.Rename(entry, backup); err != nil {
+			return "", err
+		}
+		replaced = true
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
 	if err := os.Rename(staging, entry); err != nil {
+		if replaced {
+			err = errors.Join(err, os.Rename(backup, entry))
+		}
 		return "", err
 	}
-	return filepath.Join(entry, "content"), nil
-}
-
-func restoreCache(dir string, location RemoteLocation, folder RemoteFolder) error {
-	entry, err := cachePath(dir, location)
-	if err != nil {
-		return err
-	}
-	if _, err := parseRemoteFolder(folder, location.InventoryIdentity); err != nil {
-		return err
-	}
-	for _, directory := range []string{filepath.Join(dir, cacheDir), filepath.Join(dir, cacheDir, "imports")} {
-		if err := checkCacheDirectory(directory); errors.Is(err, os.ErrNotExist) {
-			_, err = writeCache(dir, location, folder)
-			return err
-		} else if err != nil {
-			return err
-		}
-	}
-	if err := checkCacheDirectory(entry); errors.Is(err, os.ErrNotExist) {
-		_, err = writeCache(dir, location, folder)
-		return err
-	} else if err != nil {
-		return err
-	}
-	if _, _, err := readCache(dir, location); err == nil {
-		previous, _, err := readRegularFile(filepath.Join(entry, "manifest.json"))
-		if err != nil {
-			return err
-		}
-		next, err := cacheManifest(folder)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(previous, next) {
-			return fmt.Errorf("cache identity collision at %s", entry)
-		}
-	}
-	parent := filepath.Dir(entry)
-	if err := checkCacheDirectory(parent); err != nil {
-		return err
-	}
-	backup, err := os.MkdirTemp(parent, ".insitu-backup-*")
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(backup); err != nil {
-		return err
-	}
-	if err := os.Rename(entry, backup); err != nil {
-		return err
-	}
-	if _, err := writeCache(dir, location, folder); err != nil {
-		if restoreErr := os.Rename(backup, entry); restoreErr != nil {
-			return errors.Join(err, fmt.Errorf("restore cache backup %q: %w", backup, restoreErr))
-		}
-		return err
-	}
 	if err := os.RemoveAll(backup); err != nil {
-		return fmt.Errorf("remove cache backup %q: %w", backup, err)
+		return "", fmt.Errorf("remove cache backup %q: %w", backup, err)
 	}
-	return nil
+	return entry, nil
 }

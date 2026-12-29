@@ -199,10 +199,12 @@ func loadLocalImport(reference, inventoryPath string) ([]Task, error) {
 		return nil, fmt.Errorf("local import %q: %w", reference, err)
 	}
 	// Imported documents intentionally contain task definitions only.
+	folder := filepath.Dir(cleanPath(path))
 	for i, task := range document.Inventory {
 		if err := validateTask(task); err != nil {
 			return nil, fmt.Errorf("local import %q inventory item %d: %w", reference, i+1, err)
 		}
+		document.Inventory[i].Command = expandFolderMarker(task.Command, folder)
 	}
 	return document.Inventory, nil
 }

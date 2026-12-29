@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const lockVersion = 2
+const lockVersion = 3
 
 // Lock records each requested remote reference and the immutable location
 // selected when the lock was refreshed.
@@ -24,9 +25,10 @@ type Lock struct {
 
 // LockEntry is one ordered remote import in insitu.inventory.lock.
 type LockEntry struct {
-	Requested string         `yaml:"requested" json:"requested"`
-	Location  RemoteLocation `yaml:"location" json:"location"`
-	TaskIDs   []string       `yaml:"tasks" json:"tasks"`
+	Requested string                `yaml:"requested" json:"requested"`
+	Location  RemoteLocation        `yaml:"location" json:"location"`
+	TaskIDs   []string              `yaml:"tasks" json:"tasks"`
+	Files     map[string]lockedFile `yaml:"files" json:"files"`
 }
 
 // RefreshLock resolves every remote reference, validates and caches its
@@ -46,6 +48,7 @@ func RefreshLock(ctx context.Context, options Options) error {
 	}
 	lock := Lock{Version: lockVersion, Imports: []LockEntry{}}
 	tasks := make(map[string]Task)
+	var folders []RemoteFolder
 	for _, item := range items {
 		if item.task != nil || !strings.HasPrefix(item.reference, "@@") {
 			continue
@@ -68,16 +71,12 @@ func RefreshLock(ctx context.Context, options Options) error {
 		if err != nil {
 			return err
 		}
-		dir, err := writeCache(projectDir, location, folder)
-		if err != nil {
-			return fmt.Errorf("cache remote import %q: %w", item.reference, err)
-		}
 		for _, task := range remoteTasks {
-			task.dir = dir
 			task.Source = item.reference
 			replaceTask(tasks, task)
 		}
-		lock.Imports = append(lock.Imports, LockEntry{Requested: item.reference, Location: location, TaskIDs: taskIDs(remoteTasks)})
+		lock.Imports = append(lock.Imports, LockEntry{Requested: item.reference, Location: location, TaskIDs: taskIDs(remoteTasks), Files: lockedFiles(folder)})
+		folders = append(folders, folder)
 	}
 	for _, item := range items {
 		if item.task != nil || strings.HasPrefix(item.reference, "@@") {
@@ -97,6 +96,14 @@ func RefreshLock(ctx context.Context, options Options) error {
 	}
 	if err := validateProject(config, tasks); err != nil {
 		return err
+	}
+	if err := validateLock(lock); err != nil {
+		return err
+	}
+	for i, entry := range lock.Imports {
+		if _, err := writeCache(projectDir, entry.Location, folders[i]); err != nil {
+			return fmt.Errorf("cache remote import %q: %w", entry.Requested, err)
+		}
 	}
 	if err := writeLock(projectDir, lock); err != nil {
 		return fmt.Errorf("write %s: %w", lockFile, err)
@@ -130,7 +137,10 @@ func Sync(ctx context.Context, options Options) error {
 		if !slices.Equal(taskIDs(tasks), entry.TaskIDs) {
 			return fmt.Errorf("locked task index for %q does not match inventory; run fetch", entry.Requested)
 		}
-		if err := restoreCache(dir, entry.Location, folder); err != nil {
+		if !maps.Equal(lockedFiles(folder), entry.Files) {
+			return fmt.Errorf("content of %q does not match the lock; run fetch", entry.Requested)
+		}
+		if _, err := writeCache(dir, entry.Location, folder); err != nil {
 			return fmt.Errorf("restore locked import %q: %w", entry.Requested, err)
 		}
 	}
@@ -170,9 +180,13 @@ func LoadProject(_ context.Context, options Options) (*Project, error) {
 	}
 	for _, entry := range lock.Imports {
 		lockedRefs = append(lockedRefs, entry.Requested)
-		content, taskDir, err := readCache(projectDir, entry.Location)
-		if errors.Is(err, os.ErrNotExist) {
-			incomplete = append(incomplete, fmt.Sprintf("cache for %q is missing; run fetch --sync", entry.Requested))
+		content, folder, err := readCache(projectDir, entry)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errCacheMismatch) {
+			state := "is missing"
+			if errors.Is(err, errCacheMismatch) {
+				state = "does not match the lock"
+			}
+			incomplete = append(incomplete, fmt.Sprintf("cache for %q %s; run fetch --sync", entry.Requested, state))
 			for _, id := range entry.TaskIDs {
 				tasks[id] = Task{ID: id, Source: entry.Requested}
 				unavailable[id] = entry.Requested
@@ -190,7 +204,7 @@ func LoadProject(_ context.Context, options Options) (*Project, error) {
 			return nil, fmt.Errorf("locked task index for %q does not match cached inventory; run fetch", entry.Requested)
 		}
 		for _, task := range remoteTasks {
-			task.dir = taskDir
+			task.Command = expandFolderMarker(task.Command, folder)
 			task.Source = entry.Requested
 			replaceTask(tasks, task)
 			delete(unavailable, task.ID)
@@ -213,6 +227,7 @@ func LoadProject(_ context.Context, options Options) (*Project, error) {
 	for _, item := range items {
 		if item.task != nil {
 			task := *item.task
+			task.Command = expandFolderMarker(task.Command, projectDir)
 			task.Source = inventoryFile
 			replaceTask(tasks, task)
 			delete(unavailable, task.ID)
@@ -352,8 +367,11 @@ func validateLock(lock Lock) error {
 		if err := validateLocation(entry.Location); err != nil {
 			return fmt.Errorf("%s import %q: %w", lockFile, entry.Requested, err)
 		}
+		if err := validateLockedFiles(entry.Files); err != nil {
+			return fmt.Errorf("%s import %q: %w", lockFile, entry.Requested, err)
+		}
 	}
-	return nil
+	return validateCacheLayout(lock)
 }
 
 func readLock(dir string) (Lock, error) {
